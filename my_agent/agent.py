@@ -1,9 +1,9 @@
 # my_agent/agent.py
-import os
 import datetime
-from dotenv import load_dotenv
 from google.genai import types
+from dotenv import load_dotenv
 from google.adk.agents import LlmAgent
+from google.adk.models.google_llm import Gemini
 from google.adk.tools.mcp_tool.mcp_toolset import MCPToolset
 from google.adk.tools.mcp_tool.mcp_session_manager import StreamableHTTPConnectionParams
 from google.adk.tools import google_search
@@ -11,14 +11,11 @@ from google.adk.tools.agent_tool import AgentTool
 
 load_dotenv()
 
-# ---------------------------------------------------------
-#  Retry config
-# ---------------------------------------------------------
 retry_config = types.HttpRetryOptions(
-    attempts=5,
-    exp_base=7,
+    attempts=5,  # Maximum retry attempts
+    exp_base=7,  # Delay multiplier
     initial_delay=1,
-    http_status_codes=[429, 500, 503, 504],
+    http_status_codes=[429, 500, 503, 504],  # Retry on these HTTP errors
 )
 
 # ---------------------------------------------------------
@@ -32,10 +29,29 @@ kiwi_mcp_tools = MCPToolset(
 )
 
 # ---------------------------------------------------------
+# 5a) Helper tool
+# ---------------------------------------------------------
+def get_current_date() -> dict:
+    """Gets today's date as dd/mm/yyyy for strict date validation."""
+    today = datetime.datetime.now().strftime("%d/%m/%Y")
+    return {"today": today}
+
+# ---------------------------------------------------------
+# 5b) Year tool
+# ---------------------------------------------------------
+def get_year() -> dict:
+    """Gets the current year
+        Returns:
+            dict with the current year
+    """
+    current = datetime.datetime.now().year
+    return {"year": current}
+
+# ---------------------------------------------------------
 # 2) Flight agent
 # ---------------------------------------------------------
 kiwi_agent = LlmAgent(
-    model="gemini-2.5-flash",
+    model=Gemini(model="gemini-2.5-flash", retry_options=retry_config),
     name="kiwi_flight_agent",
     description="Flight search specialist using Kiwi MCP.",
     instruction=(
@@ -63,11 +79,17 @@ kiwi_agent = LlmAgent(
         "   - If your interpretation is ambiguous or could be in the past, ask a short "
         "     clarification question before calling the tool.\n"
         "\n"
-        "7) You MUST NEVER call the `search-flight` tool with a `departureDate` or `returnDate` "
+        "7) BEFORE calling `search-flight`, you MUST internally check that both "
+        "`departureDate` and `returnDate` are STRICTLY in the future (later than today).\n"
+        "   - If either date is today or in the past, you MUST NOT call the tool.\n"
+        "   - Instead, respond with a short message asking the user to choose new future dates.\n"
+        "   - Do NOT try to 'fix' the dates by yourself; always let the user confirm.\n"
+        "\n"
+        "8) You MUST NEVER call the `search-flight` tool with a `departureDate` or `returnDate` "
         "that is today or earlier than today. If the user insists on a past date, explain that you "
         "can only search for future flights and ask them to choose new dates.\n"
         "\n"
-        "8) If the user gives clearly inconsistent dates (e.g. return before departure, missing "
+        "9) If the user gives clearly inconsistent dates (e.g. return before departure, missing "
         "return date, impossible calendar dates), you MUST ask a clarification question and wait "
         "for the answer before calling `search-flight`.\n"
         "\n"
@@ -79,12 +101,11 @@ kiwi_agent = LlmAgent(
     tools=[kiwi_mcp_tools],
 )
 
-
 # ---------------------------------------------------------
 # 3) Hotel agent
 # ---------------------------------------------------------
 accommodation_agent = LlmAgent(
-    model="gemini-2.5-flash",
+    model=Gemini(model="gemini-2.5-flash", retry_options=retry_config),
     name="google_accommodation_agent",
     description="Google Search specialist for hotels, stays and general travel info.",
     instruction=(
@@ -96,13 +117,14 @@ accommodation_agent = LlmAgent(
     ),
     tools=[google_search],
 )
+
 # ---------------------------------------------------------
 # 4) Planning agent
 # ---------------------------------------------------------
 planning_agent = LlmAgent(
-    model="gemini-2.5-flash",
+    model=Gemini(model="gemini-2.5-flash", retry_options=retry_config),
     name="travel_attraction_planner",
-    description=("Planning agen that uses Google Search for finding popular places and attractions for tourists."),
+    description="Planning agen that uses Google Search for finding popular places and attractions for tourists.",
     instruction=(
         "You are a specialist in Google Search.\n"
         "- Use the `google_search` tool to find attractions, touristic places and other complementary "
@@ -110,24 +132,14 @@ planning_agent = LlmAgent(
         "- Prefer results that look like attractions and side-seeing\n"
         "- Always return links, prices and short summaries (why this option is relevant).\n"
     ),
-    tools=[google_search]
+    tools=[google_search],
 )
 
-# ---------------------------------------------------------
-# 5) Year tool
-# ---------------------------------------------------------
-def get_year() -> dict:
-    """Gets the current year
-        Returns:
-            dict with the current year
-    """
-    current = datetime.datetime.now().year
-    return { "year" : current}
 # ---------------------------------------------------------
 # 6) Root agent
 # ---------------------------------------------------------
 root_agent = LlmAgent(
-    model="gemini-2.5-flash",
+    model=Gemini(model="gemini-2.5-flash", retry_options=retry_config),
     name="travel_coordinator",
     description=(
         "Coordinator agent that plans trips using flights (Kiwi MCP), hotels "
@@ -144,17 +156,27 @@ root_agent = LlmAgent(
         "  (if round trip), number of travelers, and any budget/comfort constraints.\n"
         "- If dates or locations are missing, ambiguous, or clearly invalid, ask a SHORT "
         "  clarification question BEFORE calling any tools or sub-agents.\n"
-        "- You may use the get_year tool to obtain the current year, but do not silently change "
-        "  the year the user seems to intend; always confirm if you have to adjust it.\n"
+        "- You may use the get_year tool to obtain the current year.\n"
+        "  before deciding whether dates are in the future.\n"
         "\n"
-        "2) DELEGATE TO SPECIALIST AGENTS\n"
+        "2) STRICT DATE VALIDATION (VERY IMPORTANT)\n"
+        "- If either departure or return is today or in the past:\n"
+        "   * DO NOT call the flight specialist or any MCP tool.\n"
+        "   * Instead, respond with a short message like:\n"
+        "     'The dates you chose are not in the future. Kiwi can only search future flights. "
+        "Please choose new dates that are after today.'\n"
+        "   * Then wait for the user to provide new dates.\n"
+        "- Do NOT silently move dates to next year. If you think the user meant next year, "
+        "  ask them explicitly.\n"
+        "\n"
+        "3) DELEGATE TO SPECIALIST AGENTS\n"
         "- Use the flight specialist agent when you need to search or compare flights.\n"
         "- Use the accommodation specialist agent for hotels, stays, and destination info.\n"
         "- Use the planning specialist agent for attractions, sightseeing and activities.\n"
         "- When delegating, summarize in ONE sentence what you want the sub-agent to do "
         "  (e.g. 'Find 3–5 flights from PRG to BCN between 17/11/2025 and 24/11/2025').\n"
         "\n"
-        "3) STRUCTURE YOUR FINAL ANSWER\n"
+        "4) STRUCTURE YOUR FINAL ANSWER\n"
         "For each user request where it makes sense, provide up to 3 options:\n"
         "  1) Cheapest combination (flight + stay)\n"
         "  2) Most comfortable option\n"
@@ -165,20 +187,20 @@ root_agent = LlmAgent(
         "  - 1–2 sentences explaining why you chose this option (e.g. 'very low price', "
         "    'shortest total travel time', 'great reviews, close to city center').\n"
         "\n"
-        "4) ALWAYS ADD THINGS TO DO\n"
+        "5) ALWAYS ADD THINGS TO DO\n"
         "At the end of your answer, always provide a short bullet list of attractions or places "
         "to visit at the destination, with links where available.\n"
         "\n"
-        "5) COMMUNICATION STYLE\n"
+        "6) COMMUNICATION STYLE\n"
         "- Be concise but friendly.\n"
         "- When you have to ask clarifying questions, ask only what is necessary (dates, origin, "
         "  destination, duration, or budget) in a single short message.\n"
     ),
     tools=[
         get_year,
+        get_current_date,
         AgentTool(agent=kiwi_agent),
         AgentTool(agent=accommodation_agent),
         AgentTool(agent=planning_agent),
     ],
 )
-
